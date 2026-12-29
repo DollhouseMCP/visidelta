@@ -18,8 +18,6 @@ fs.writeFileSync(path.join(root, "new/panel.html"), `<!doctype html>
 async function checkHighlights() {
   const byId = id => document.getElementById(id);
   const click = id => byId(id).click();
-  let old = byId("oldFrame");
-  let current = byId("newFrame");
   const meta = () => byId("diffMeta").textContent;
   const count = selector => document.querySelectorAll(selector).length;
   const check = (condition, message) => {
@@ -48,6 +46,9 @@ async function checkHighlights() {
   }
 
   await until(() => meta() === "+3 / -2 / ~1", "Unexpected initial diff");
+  // The first route replaces the placeholder frames after routes.json loads.
+  let old = byId("oldFrame");
+  let current = byId("newFrame");
   check(!count(".highlights > div"), "Highlights should start off");
   click("highlightBtn");
   await until(() => marked(old, "header", "del") && marked(current, "h1", "add"), "Missing replacement");
@@ -77,6 +78,15 @@ async function checkHighlights() {
   click("splitBtn");
   current.contentDocument.querySelector("footer").scrollIntoView();
   await until(() => marked(current, "footer", "add") && !marked(current, "h1", "add"), "Scroll");
+
+  // Deleting the first A leaves B and the second A in their original order.
+  click("moveBtn");
+  old.contentDocument.body.innerHTML = "<p>A</p><p>B</p><p>A</p>";
+  current.contentDocument.body.innerHTML = "<p>B</p><p>A</p>";
+  await until(() => meta() === "+0 / -1 / ~0", "Spurious changes after deleting a duplicate");
+  check(count(".highlights > div") === 1 && marked(old, "p:first-child", "del"),
+    "Only the first A should be marked as deleted");
+  click("moveBtn");
   click("highlightBtn");
   check(!count(".highlights > div"), "Markers left after toggle off");
 

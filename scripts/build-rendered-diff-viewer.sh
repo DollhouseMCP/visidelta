@@ -585,33 +585,61 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
       }
 
       function compareBlocks(oldBlocks, newBlocks) {
-        // Pair duplicate occurrences one-to-one. Only identical content can
-        // be moved: even a one-word edit must remain visible with Moved off.
         const positions = new Map();
+        const nextEqual = new Array(oldBlocks.length);
         for (let i = oldBlocks.length - 1; i >= 0; i--) {
           const key = oldBlocks[i].key;
           if (!positions.has(key)) positions.set(key, []);
-          positions.get(key).push(i);
+          const indices = positions.get(key);
+          nextEqual[i] = indices[indices.length - 1];
+          indices.push(i);
+          oldBlocks[i].kind = "del";
         }
-        // The longest increasing subsequence of old positions stayed in
-        // order. An insertion near the top mustn't mark the rest as moved.
+
+        // Hunt–Szymanski LCS. Visit matches in descending order so one new
+        // block cannot extend a subsequence that already includes it.
         const tails = [];
-        for (const block of newBlocks) {
-          const index = positions.get(block.key)?.pop();
-          if (index === undefined) continue;
-          block.index = index;
-          block.kind = oldBlocks[index].kind = "move";
-          let lo = 0, hi = tails.length;
-          while (lo < hi) {
-            const mid = (lo + hi) >> 1;
-            if (tails[mid].index < index) lo = mid + 1;
-            else hi = mid;
+        let successors;
+        for (let j = 0; j < newBlocks.length; j++) {
+          const block = newBlocks[j];
+          block.kind = "add";
+          const matches = successors ?? positions.get(block.key) ?? [];
+          successors = newBlocks[j + 1]?.key === block.key ? [] : null;
+          let lastSlot = -1;
+          for (const i of matches) {
+            let lo = 0, hi = tails.length;
+            while (lo < hi) {
+              const mid = (lo + hi) >> 1;
+              if (tails[mid].oldIndex < i) lo = mid + 1;
+              else hi = mid;
+            }
+            if (tails[lo]?.oldIndex === i) continue;
+            tails[lo] = { oldIndex: i, newIndex: j, previous: tails[lo - 1] };
+
+            // For a repeated new key, only tails improved on this pass
+            // can yield new improvements next time. Keep the first equal
+            // old index after each such tail to avoid a quadratic run.
+            if (successors && nextEqual[i] !== undefined) {
+              if (lastSlot === lo) successors.pop();
+              successors.push(nextEqual[i]);
+              lastSlot = lo;
+            }
           }
-          block.previous = tails[lo - 1];
-          tails[lo] = block;
         }
-        for (let block = tails[tails.length - 1]; block; block = block.previous) {
-          block.kind = oldBlocks[block.index].kind = "same";
+        for (let pair = tails[tails.length - 1]; pair; pair = pair.previous) {
+          oldBlocks[pair.oldIndex].kind = newBlocks[pair.newIndex].kind = "same";
+        }
+
+        // Pair only the remaining identical occurrences as moves.
+        for (const block of newBlocks) {
+          if (block.kind === "same") continue;
+          const indices = positions.get(block.key);
+          while (indices?.length) {
+            const old = oldBlocks[indices.pop()];
+            if (old.kind === "same") continue;
+            old.kind = block.kind = "move";
+            break;
+          }
         }
         return {
           old: oldBlocks.filter(block => block.kind !== "same"),
