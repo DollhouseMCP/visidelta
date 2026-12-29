@@ -141,11 +141,12 @@ rewrite_prefixed_links_relative() {
   local segment="$2"
   local needle="/${segment}/"
 
+  # BSD grep's -Z does not terminate filenames with NUL. --null works on both.
   while IFS= read -r -d '' html_file; do
     local dir rel prefix count i
     dir="$(dirname "$html_file")"
     if [[ "$dir" == "$site_dir" ]]; then
-      prefix=""
+      prefix="./"
     else
       rel="${dir#"$site_dir"/}"
       count="$(awk -F'/' '{print NF}' <<<"$rel")"
@@ -154,8 +155,8 @@ rewrite_prefixed_links_relative() {
         prefix+="../"
       done
     fi
-    NEEDLE="$needle" REPL="$prefix" perl -0pi -e 's/\Q$ENV{NEEDLE}\E/$ENV{REPL}/g;' "$html_file"
-  done < <(grep -rIlZ -- "$needle" "$site_dir")
+    NEEDLE="$needle" REPL="$prefix" perl -0pi -e 's{(?<![\w./-])\Q$ENV{NEEDLE}\E}{$ENV{REPL}}g;' "$html_file"
+  done < <(grep -rIl --null -- "$needle" "$site_dir")
 }
 
 # Hosted previews often live under nested paths. Convert absolute /old/... and
@@ -262,7 +263,7 @@ route_for_markdown() {
   fi
 }
 
-EXCLUDE_GLOBS=(README.md LICENSE LICENSING.md docs/* scripts/* .github/*)
+EXCLUDE_GLOBS=(README.md LICENSE LICENSING.md 'docs/*' 'scripts/*' '.github/*' '_includes/*' '_layouts/*' '_data/*')
 if [[ -n "${EXTRA_EXCLUDE_GLOBS:-}" ]]; then
   # shellcheck disable=SC2206
   EXCLUDE_GLOBS+=( ${EXTRA_EXCLUDE_GLOBS} )
@@ -422,10 +423,16 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
       .hint { margin-left: auto; color: var(--muted); font-size: 0.86rem; }
       .stage { flex: 1 1 auto; display: grid; gap: 0; min-height: 0; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
       .stage.split { grid-template-columns: 1fr 1fr; }
-      .old-pane, .new-pane { min-width: 0; }
+      .stage, .pane { position: relative; }
+      .pane { min-width: 0; min-height: 0; overflow: hidden; }
       iframe { display: block; width: 100%; height: 100%; min-height: 0; border: 0; background: #fff; }
-      .single .new-pane, .single-old .new-pane, .single-new .old-pane { display: none; }
-      .single .old-pane, .single-old .old-pane, .single-new .new-pane { display: block; }
+      /* Keep both documents laid out at the same width for comparison. */
+      .single-old .new-pane, .single-new .old-pane { position: absolute; inset: 0; visibility: hidden; }
+      .highlights { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+      .highlights > div { position: absolute; border: 2px solid; }
+      .rsd-add-hl { color: #059669; background: rgba(16, 185, 129, 0.2); }
+      .rsd-del-hl { color: #dc2626; background: rgba(239, 68, 68, 0.2); }
+      .rsd-move-hl { color: #d97706; background: rgba(245, 158, 11, 0.2); }
       .labels { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid var(--line); background: #fff; font-size: 0.8rem; color: var(--muted); }
       .labels > div { padding: 0.35rem 0.55rem; border-right: 1px solid var(--line); }
       .labels > div:last-child { border-right: 0; }
@@ -469,8 +476,14 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
           <div>New (current branch)</div>
         </div>
         <div id="stage" class="stage split">
-          <iframe class="old-pane" id="oldFrame"></iframe>
-          <iframe class="new-pane" id="newFrame"></iframe>
+          <div class="pane old-pane">
+            <iframe id="oldFrame" title="Old"></iframe>
+            <div class="highlights" aria-hidden="true"></div>
+          </div>
+          <div class="pane new-pane">
+            <iframe id="newFrame" title="New"></iframe>
+            <div class="highlights" aria-hidden="true"></div>
+          </div>
         </div>
       </section>
     </div>
@@ -497,15 +510,10 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
       const allBtns = [splitBtn, oldBtn, newBtn];
       let pages = [];
       let currentRoute = "/";
-      let currentPage = null;
-      let currentAdds = [];
-      let currentDels = [];
-      let currentMoved = [];
       let highlightEnabled = false;
       let showAdds = true;
       let showDels = true;
       let showMoved = false;
-      const diffCache = {};
 
       function currentIndex() {
         return pages.findIndex((p) => normalizeRoute(p.route) === currentRoute);
@@ -543,233 +551,184 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
         return last.includes(".") ? withLeading : `${withLeading}/`;
       }
 
-      function normalizeText(str) {
-        return (str || "").toLowerCase().replace(/\s+/g, " ").trim();
-      }
-
-      function canonicalForCompare(str) {
-        return normalizeText(str)
-          .replace(/[^a-z0-9 ]+/g, " ")
-          .replace(/\s+/g, " ")
-          .trim();
-      }
-
-      function cleanDiffLine(str) {
-        let s = (str || "").trim();
-        s = s.replace(/\[(.*?)\]\((.*?)\)/g, "$1");
-        s = s.replace(/`+/g, "");
-        s = s.replace(/^#{1,6}\s+/, "");
-        s = s.replace(/^[-*+]\s+/, "");
-        s = s.replace(/^\d+\.\s+/, "");
-        s = s.replace(/<[^>]+>/g, " ");
-        s = s.replace(/\s+/g, " ").trim();
-        if (s.length < 10) return "";
-        return s;
-      }
-
-      function tokenizeForCompare(str) {
-        const canon = canonicalForCompare(str);
-        if (!canon) return [];
-        return canon.split(" ").filter(Boolean);
-      }
-
-      function overlapScore(a, b) {
-        const aTokens = tokenizeForCompare(a);
-        const bTokens = tokenizeForCompare(b);
-        if (!aTokens.length || !bTokens.length) return 0;
-        const bSet = new Set(bTokens);
-        let common = 0;
-        for (const token of aTokens) {
-          if (bSet.has(token)) common += 1;
-        }
-        const denom = Math.max(aTokens.length, bTokens.length);
-        return denom ? common / denom : 0;
-      }
-
-      function looksLikeMovedPair(addLine, delLine) {
-        const addCanon = canonicalForCompare(cleanDiffLine(addLine));
-        const delCanon = canonicalForCompare(cleanDiffLine(delLine));
-        if (!addCanon || !delCanon) return false;
-        if (addCanon === delCanon) return true;
-        const minLen = Math.min(addCanon.length, delCanon.length);
-        const maxLen = Math.max(addCanon.length, delCanon.length);
-        const ratio = maxLen ? minLen / maxLen : 0;
-        if (minLen >= 24 && ratio >= 0.72 && (addCanon.includes(delCanon) || delCanon.includes(addCanon))) {
-          return true;
-        }
-        return ratio >= 0.72 && overlapScore(addCanon, delCanon) >= 0.78;
-      }
-
-      async function loadDiffForPage(page) {
-        if (!page) return { additions: [], deletions: [] };
-        if (diffCache[page.id]) return diffCache[page.id];
-        const [addRaw, delRaw] = await Promise.all([
-          fetch(`./diffs/${page.id}.add.txt`).then((r) => (r.ok ? r.text() : "")),
-          fetch(`./diffs/${page.id}.del.txt`).then((r) => (r.ok ? r.text() : "")),
-        ]);
-        const additionsRaw = addRaw.split("\n").map(cleanDiffLine).filter(Boolean);
-        const deletionsRaw = delRaw.split("\n").map(cleanDiffLine).filter(Boolean);
-        const addMap = new Map();
-        const delMap = new Map();
-        additionsRaw.forEach((line) => {
-          const norm = normalizeText(line);
-          if (!norm) return;
-          if (!addMap.has(norm)) addMap.set(norm, line);
-        });
-        deletionsRaw.forEach((line) => {
-          const norm = normalizeText(line);
-          if (!norm) return;
-          if (!delMap.has(norm)) delMap.set(norm, line);
-        });
-        const moved = [];
-        addMap.forEach((line, norm) => {
-          if (delMap.has(norm)) {
-            moved.push(line);
-            addMap.delete(norm);
-            delMap.delete(norm);
-          }
-        });
-
-        const remainingAdds = Array.from(addMap.values());
-        const remainingDels = Array.from(delMap.values());
-        const consumedAdds = new Set();
-        const consumedDels = new Set();
-        for (let i = 0; i < remainingAdds.length; i += 1) {
-          if (consumedAdds.has(i)) continue;
-          const addLine = remainingAdds[i];
-          let bestIdx = -1;
-          let bestScore = 0;
-          for (let j = 0; j < remainingDels.length; j += 1) {
-            if (consumedDels.has(j)) continue;
-            const delLine = remainingDels[j];
-            if (!looksLikeMovedPair(addLine, delLine)) continue;
-            const score = overlapScore(addLine, delLine);
-            if (score > bestScore) {
-              bestScore = score;
-              bestIdx = j;
-            }
-          }
-          if (bestIdx >= 0) {
-            consumedAdds.add(i);
-            consumedDels.add(bestIdx);
-            moved.push(addLine);
+      // Compare what the build actually rendered. Markdown diffs can be empty
+      // for HTML, includes and data files, or differ from the displayed copy.
+      function renderedBlocks(doc, side) {
+        const root = new URL("./" + side + "/", location.href).href;
+        function localPath(value) {
+          if (!value || value.startsWith("#")) return value;
+          try {
+            const url = new URL(value, doc.baseURI).href;
+            return url.startsWith(root) ? url.slice(root.length) : url;
+          } catch {
+            return value;
           }
         }
-        consumedAdds.forEach((idx) => {
-          const key = normalizeText(remainingAdds[idx]);
-          addMap.delete(key);
-        });
-        consumedDels.forEach((idx) => {
-          const key = normalizeText(remainingDels[idx]);
-          delMap.delete(key);
-        });
 
-        const additions = Array.from(addMap.values());
-        const deletions = Array.from(delMap.values());
-        diffCache[page.id] = { additions, deletions, moved };
-        return diffCache[page.id];
-      }
-
-      function ensureFrameHighlightStyle(doc) {
-        if (!doc || doc.getElementById("rsd-diff-style")) return;
-        const style = doc.createElement("style");
-        style.id = "rsd-diff-style";
-        style.textContent = `
-          .rsd-add-hl { box-shadow: inset 0 0 0 2px rgba(16, 185, 129, 0.45) !important; background: rgba(16, 185, 129, 0.12) !important; }
-          .rsd-del-hl { box-shadow: inset 0 0 0 2px rgba(239, 68, 68, 0.45) !important; background: rgba(239, 68, 68, 0.12) !important; }
-          .rsd-move-hl { box-shadow: inset 0 0 0 2px rgba(245, 158, 11, 0.45) !important; background: rgba(245, 158, 11, 0.12) !important; }
-        `;
-        doc.head.appendChild(style);
-      }
-
-      function clearFrameHighlights(frame) {
-        const doc = frame.contentDocument;
-        if (!doc) return;
-        doc.querySelectorAll(".rsd-add-hl, .rsd-del-hl, .rsd-move-hl").forEach((el) => {
-          el.classList.remove("rsd-add-hl");
-          el.classList.remove("rsd-del-hl");
-          el.classList.remove("rsd-move-hl");
-        });
-      }
-
-      function applyLinesToFrame(frame, lines, className) {
-        const doc = frame.contentDocument;
-        if (!doc) return;
-        ensureFrameHighlightStyle(doc);
-        const snippets = lines.map((line) => normalizeText(cleanDiffLine(line))).filter((line) => line.length >= 10);
-        if (!snippets.length) return;
-        const targets = Array.from(doc.querySelectorAll("main p, main li, main h1, main h2, main h3, main h4, main h5, main h6, main td, main th, main blockquote, main figcaption"));
-        targets.forEach((el) => {
-          const text = normalizeText(el.innerText || "");
-          if (!text) return;
-          if (snippets.some((snippet) => text.includes(snippet))) {
-            el.classList.add(className);
-          }
-        });
-      }
-
-      function refreshDiffMeta(addCount = currentAdds.length, delCount = currentDels.length, movedCount = currentMoved.length) {
-        diffMeta.textContent = `+${addCount} / -${delCount} / ~${movedCount}`;
-      }
-
-      function classifyRenderedDiffLines() {
-        const oldDoc = oldFrame.contentDocument;
-        const newDoc = newFrame.contentDocument;
-        if (!oldDoc || !newDoc || !oldDoc.body || !newDoc.body) {
-          return { adds: currentAdds, dels: currentDels, moved: currentMoved };
+        const blocks = [];
+        for (const el of [doc.body, ...doc.body.querySelectorAll("*")]) {
+          if (el.matches("script, style, noscript, template, svg *")) continue;
+          // Use direct text so a changed paragraph doesn't mark all its ancestors.
+          const text = Array.from(el.childNodes)
+            .filter(node => node.nodeType === Node.TEXT_NODE)
+            .map(node => node.data).join(" ").replace(/\s+/g, " ").trim();
+          const src = el.getAttribute("src");
+          const href = el.getAttribute("href");
+          const graphic = el.localName === "svg" ? el.innerHTML : null;
+          if (!text && !src && !href && !graphic && !el.matches("input, button, video, canvas, hr")) continue;
+          if (!el.getClientRects().length || doc.defaultView.getComputedStyle(el).visibility !== "visible") continue;
+          const key = JSON.stringify([el.localName, text, localPath(src), localPath(href), graphic,
+            el.getAttribute("alt"), el.getAttribute("value"), el.getAttribute("placeholder")]);
+          blocks.push({ el, key });
         }
-
-        const oldText = canonicalForCompare(oldDoc.body.innerText || "");
-        const newText = canonicalForCompare(newDoc.body.innerText || "");
-        const adds = [];
-        const dels = [];
-        const moved = [...currentMoved];
-
-        currentAdds.forEach((line) => {
-          const canon = canonicalForCompare(cleanDiffLine(line));
-          if (canon && oldText.includes(canon)) moved.push(line);
-          else adds.push(line);
-        });
-
-        currentDels.forEach((line) => {
-          const canon = canonicalForCompare(cleanDiffLine(line));
-          if (canon && newText.includes(canon)) moved.push(line);
-          else dels.push(line);
-        });
-
-        const seen = new Set();
-        const movedDeduped = [];
-        moved.forEach((line) => {
-          const key = canonicalForCompare(cleanDiffLine(line));
-          if (!key || seen.has(key)) return;
-          seen.add(key);
-          movedDeduped.push(line);
-        });
-
-        return { adds, dels, moved: movedDeduped };
+        return blocks;
       }
+
+      function compareBlocks(oldBlocks, newBlocks) {
+        // Pair duplicate occurrences one-to-one. Only identical content can
+        // be moved: even a one-word edit must remain visible with Moved off.
+        const positions = new Map();
+        for (let i = oldBlocks.length - 1; i >= 0; i--) {
+          const key = oldBlocks[i].key;
+          if (!positions.has(key)) positions.set(key, []);
+          positions.get(key).push(i);
+        }
+        // The longest increasing subsequence of old positions stayed in
+        // order. An insertion near the top mustn't mark the rest as moved.
+        const tails = [];
+        for (const block of newBlocks) {
+          const index = positions.get(block.key)?.pop();
+          if (index === undefined) continue;
+          block.index = index;
+          block.kind = oldBlocks[index].kind = "move";
+          let lo = 0, hi = tails.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (tails[mid].index < index) lo = mid + 1;
+            else hi = mid;
+          }
+          block.previous = tails[lo - 1];
+          tails[lo] = block;
+        }
+        for (let block = tails[tails.length - 1]; block; block = block.previous) {
+          block.kind = oldBlocks[block.index].kind = "same";
+        }
+        return {
+          old: oldBlocks.filter(block => block.kind !== "same"),
+          new: newBlocks.filter(block => block.kind !== "same")
+        };
+      }
+
+      // The borderless frame and its overlay share a viewport. Paint only
+      // in the viewer, above the site's stacking contexts and outside its CSP.
+      function paint(frame, blocks, kind, enabled) {
+        const layer = frame.nextElementSibling;
+        const { clientWidth, clientHeight } = frame;
+        const markers = document.createDocumentFragment();
+        for (const block of blocks) {
+          if (block.kind === "move" ? !showMoved : !enabled) continue;
+          for (const rect of block.el.getClientRects()) {
+            if (!rect.width || !rect.height || rect.bottom <= 0 || rect.right <= 0 ||
+                rect.top >= clientHeight || rect.left >= clientWidth) continue;
+            const marker = document.createElement("div");
+            marker.className = "rsd-" + (block.kind || kind) + "-hl";
+            marker.style.left = rect.left + "px";
+            marker.style.top = rect.top + "px";
+            marker.style.width = rect.width + "px";
+            marker.style.height = rect.height + "px";
+            markers.appendChild(marker);
+          }
+        }
+        layer.replaceChildren(markers);
+      }
+
+      let changes = null;
+      let pending = 0;
+      let disconnect = () => {};
 
       function applyHighlights() {
-        clearFrameHighlights(oldFrame);
-        clearFrameHighlights(newFrame);
-        const classified = classifyRenderedDiffLines();
-        refreshDiffMeta(classified.adds.length, classified.dels.length, classified.moved.length);
-        if (!highlightEnabled) return;
-        if (showDels) applyLinesToFrame(oldFrame, classified.dels, "rsd-del-hl");
-        if (showAdds) applyLinesToFrame(newFrame, classified.adds, "rsd-add-hl");
-        if (showMoved) {
-          applyLinesToFrame(oldFrame, classified.moved, "rsd-move-hl");
-          applyLinesToFrame(newFrame, classified.moved, "rsd-move-hl");
+        if (!highlightEnabled || !changes) {
+          oldFrame.nextElementSibling.replaceChildren();
+          newFrame.nextElementSibling.replaceChildren();
+          return;
         }
+        paint(oldFrame, changes.old, "del", showDels);
+        paint(newFrame, changes.new, "add", showAdds);
+      }
+
+      function resetFrames() {
+        disconnect();
+        cancelAnimationFrame(pending);
+        pending = 0;
+        changes = null;
+        applyHighlights();
+        diffMeta.textContent = "Loading…";
+      }
+
+      function connectFrames() {
+        resetFrames();
+        const frames = [oldFrame, newFrame];
+        const docs = frames.map(frame => frame.contentDocument);
+        if (docs.some(doc => !doc)) {
+          diffMeta.textContent = "Highlights require same-origin pages";
+          return;
+        }
+        // load also fires for about:blank, reloads and superseded routes.
+        if (docs.some((doc, i) => !doc.body || doc.readyState !== "complete" ||
+            doc.URL.split("#")[0] !== frames[i].src.split("#")[0])) return;
+
+        function schedule() {
+          if (pending) return;
+          pending = requestAnimationFrame(() => {
+            pending = 0;
+            if (!changes) {
+              changes = compareBlocks(renderedBlocks(docs[0], "old"), renderedBlocks(docs[1], "new"));
+              const moved = changes.new.filter(block => block.kind === "move").length;
+              diffMeta.textContent = "+" + (changes.new.length - moved) + " / -" +
+                (changes.old.length - moved) + " / ~" + moved;
+            }
+            applyHighlights();
+          });
+        }
+
+        function invalidate() {
+          changes = null;
+          schedule();
+        }
+
+        const mutations = new MutationObserver(invalidate);
+        const sizes = new ResizeObserver(invalidate);
+        for (const doc of docs) {
+          mutations.observe(doc.body, { subtree: true, childList: true, characterData: true,
+            attributes: true, attributeFilter: ["class", "style", "hidden", "src", "href", "alt", "value", "placeholder"] });
+          sizes.observe(doc.body);
+          doc.defaultView.addEventListener("resize", invalidate);
+          doc.defaultView.addEventListener("scroll", schedule, true);
+          doc.defaultView.addEventListener("pagehide", resetFrames);
+          doc.addEventListener("load", invalidate, true);
+        }
+        disconnect = () => {
+          mutations.disconnect();
+          sizes.disconnect();
+          for (const doc of docs) {
+            doc.defaultView?.removeEventListener("resize", invalidate);
+            doc.defaultView?.removeEventListener("scroll", schedule, true);
+            doc.defaultView?.removeEventListener("pagehide", resetFrames);
+            doc.removeEventListener("load", invalidate, true);
+          }
+          disconnect = () => {};
+        };
+        schedule();
       }
 
       function setToggle(btn, enabled) {
         btn.classList.toggle("toggle-on", enabled);
       }
 
-      async function updateRoute(route) {
+      function updateRoute(route) {
+        resetFrames();
         currentRoute = normalizeRoute(route);
-        currentPage = pages.find((p) => normalizeRoute(p.route) === currentRoute) || null;
+        const currentPage = pages.find((p) => normalizeRoute(p.route) === currentRoute);
         // Each frame uses its own side's route so a permalink that changed
         // between base and current still renders on both sides.
         const oldRoute = normalizeRoute((currentPage && currentPage.old_route) || currentRoute);
@@ -787,12 +746,6 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
         history.replaceState({}, "", url.toString());
         renderRouteList();
         refreshPageMeta();
-        const diff = await loadDiffForPage(currentPage);
-        currentAdds = diff.additions;
-        currentDels = diff.deletions;
-        currentMoved = diff.moved || [];
-        refreshDiffMeta();
-        applyHighlights();
       }
 
       function renderRouteList() {
@@ -862,8 +815,8 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
           goRelative(1);
         }
       });
-      oldFrame.addEventListener("load", applyHighlights);
-      newFrame.addEventListener("load", applyHighlights);
+      oldFrame.addEventListener("load", connectFrames);
+      newFrame.addEventListener("load", connectFrames);
 
       fetch("./routes.json")
         .then((r) => r.json())
@@ -874,7 +827,6 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
           const known = pages.some((p) => normalizeRoute(p.route) === requested);
           const fallback = pages.length ? normalizeRoute(pages[0].route) : "/";
           updateRoute(known ? requested : fallback);
-          refreshDiffMeta();
         });
     </script>
   </body>
