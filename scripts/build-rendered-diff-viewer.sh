@@ -429,7 +429,7 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
       /* Keep both documents laid out at the same width for comparison. */
       .single-old .new-pane, .single-new .old-pane { position: absolute; inset: 0; visibility: hidden; }
       .highlights { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
-      .highlights > div { position: absolute; border: 2px solid; }
+      .highlights > div { position: absolute; box-shadow: inset 0 0 0 2px currentColor; }
       .rsd-add-hl { color: #059669; background: rgba(16, 185, 129, 0.2); }
       .rsd-del-hl { color: #dc2626; background: rgba(239, 68, 68, 0.2); }
       .rsd-move-hl { color: #d97706; background: rgba(245, 158, 11, 0.2); }
@@ -490,8 +490,8 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
     <script>
       const routeList = document.getElementById("routeList");
       const routeCode = document.getElementById("route");
-      const oldFrame = document.getElementById("oldFrame");
-      const newFrame = document.getElementById("newFrame");
+      let oldFrame = document.getElementById("oldFrame");
+      let newFrame = document.getElementById("newFrame");
       const oldLink = document.getElementById("oldLink");
       const newLink = document.getElementById("newLink");
       const prevBtn = document.getElementById("prevBtn");
@@ -619,23 +619,74 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
         };
       }
 
+      function establishesFixedContainingBlock(style) {
+        return [style.transform, style.translate, style.rotate, style.scale, style.perspective,
+          style.filter, style.backdropFilter].some(value => value && value !== "none") ||
+          /layout|paint|strict|content/.test(style.contain) || style.contentVisibility === "auto" ||
+          /transform|translate|rotate|scale|perspective|filter|contain/.test(style.willChange);
+      }
+
+      function clipBounds(el, viewport) {
+        const bounds = { ...viewport };
+        const doc = el.ownerDocument;
+        const view = doc.defaultView;
+        let position = view.getComputedStyle(el).position;
+        for (let parent = el.parentElement; parent && parent !== doc.documentElement; parent = parent.parentElement) {
+          const style = view.getComputedStyle(parent);
+          if (style.display === "contents") continue;
+          // Out-of-flow boxes escape clips between them and their containing
+          // block. A fixed subtree can escape all the way to the viewport.
+          if ((position === "fixed" || (position === "absolute" && style.position === "static")) &&
+              !establishesFixedContainingBlock(style)) continue;
+          position = style.position;
+          if (style.display === "inline" || (style.overflowX === "visible" && style.overflowY === "visible")) continue;
+          // With a visible root, body overflow applies to the viewport.
+          if (parent === doc.body && view.getComputedStyle(doc.documentElement).overflow === "visible") continue;
+
+          // The scrollport excludes borders and scrollbars. Convert its
+          // client dimensions to viewport coordinates, including CSS scaling.
+          const box = parent.getBoundingClientRect();
+          if (style.overflowX !== "visible") {
+            const scale = parent.offsetWidth ? box.width / parent.offsetWidth : 1;
+            const left = box.left + parent.clientLeft * scale;
+            bounds.left = Math.max(bounds.left, left);
+            bounds.right = Math.min(bounds.right, left + parent.clientWidth * scale);
+          }
+          if (style.overflowY !== "visible") {
+            const scale = parent.offsetHeight ? box.height / parent.offsetHeight : 1;
+            const top = box.top + parent.clientTop * scale;
+            bounds.top = Math.max(bounds.top, top);
+            bounds.bottom = Math.min(bounds.bottom, top + parent.clientHeight * scale);
+          }
+        }
+        return bounds;
+      }
+
       // The borderless frame and its overlay share a viewport. Paint only
       // in the viewer, above the site's stacking contexts and outside its CSP.
       function paint(frame, blocks, kind, enabled) {
         const layer = frame.nextElementSibling;
         const { clientWidth, clientHeight } = frame;
+        const viewport = { left: 0, top: 0, right: clientWidth, bottom: clientHeight };
         const markers = document.createDocumentFragment();
         for (const block of blocks) {
           if (block.kind === "move" ? !showMoved : !enabled) continue;
+          let bounds;
           for (const rect of block.el.getClientRects()) {
             if (!rect.width || !rect.height || rect.bottom <= 0 || rect.right <= 0 ||
                 rect.top >= clientHeight || rect.left >= clientWidth) continue;
+            bounds ??= clipBounds(block.el, viewport);
+            const left = Math.max(rect.left, bounds.left);
+            const top = Math.max(rect.top, bounds.top);
+            const width = Math.min(rect.right, bounds.right) - left;
+            const height = Math.min(rect.bottom, bounds.bottom) - top;
+            if (width <= 0 || height <= 0) continue;
             const marker = document.createElement("div");
             marker.className = "rsd-" + (block.kind || kind) + "-hl";
-            marker.style.left = rect.left + "px";
-            marker.style.top = rect.top + "px";
-            marker.style.width = rect.width + "px";
-            marker.style.height = rect.height + "px";
+            marker.style.left = left + "px";
+            marker.style.top = top + "px";
+            marker.style.width = width + "px";
+            marker.style.height = height + "px";
             markers.appendChild(marker);
           }
         }
@@ -665,17 +716,25 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
         diffMeta.textContent = "Loading…";
       }
 
-      function connectFrames() {
+      // A fresh pair of frame elements identifies each sidebar navigation.
+      // Redirects and links can change either document without changing src.
+      function loadFrame(previous, src) {
+        const frame = previous.cloneNode(false);
+        frame.src = src;
+        frame.addEventListener("load", connectFrames);
+        previous.replaceWith(frame);
+        return frame;
+      }
+
+      function connectFrames(event) {
+        if (event.currentTarget !== oldFrame && event.currentTarget !== newFrame) return;
         resetFrames();
-        const frames = [oldFrame, newFrame];
-        const docs = frames.map(frame => frame.contentDocument);
+        const docs = [oldFrame.contentDocument, newFrame.contentDocument];
         if (docs.some(doc => !doc)) {
           diffMeta.textContent = "Highlights require same-origin pages";
           return;
         }
-        // load also fires for about:blank, reloads and superseded routes.
-        if (docs.some((doc, i) => !doc.body || doc.readyState !== "complete" ||
-            doc.URL.split("#")[0] !== frames[i].src.split("#")[0])) return;
+        if (docs.some(doc => !doc.body || doc.readyState !== "complete" || doc.URL === "about:blank")) return;
 
         function schedule() {
           if (pending) return;
@@ -736,8 +795,8 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
         const oldSrc = `./old${oldRoute}`;
         const newSrc = `./new${newRoute}`;
         routeCode.textContent = currentRoute;
-        oldFrame.src = oldSrc;
-        newFrame.src = newSrc;
+        oldFrame = loadFrame(oldFrame, oldSrc);
+        newFrame = loadFrame(newFrame, newSrc);
         oldLink.href = oldSrc;
         newLink.href = newSrc;
 
@@ -815,8 +874,6 @@ cat >"$OUT_DIR/viewer.html" <<'HTML'
           goRelative(1);
         }
       });
-      oldFrame.addEventListener("load", connectFrames);
-      newFrame.addEventListener("load", connectFrames);
 
       fetch("./routes.json")
         .then((r) => r.json())

@@ -5,14 +5,21 @@ const root = process.argv[2];
 const routes = require(path.join(root, "routes.json"));
 routes.push({ id: "h001", file: "info.html", route: "/info.html", old_route: "/about/" });
 fs.writeFileSync(path.join(root, "routes.json"), JSON.stringify(routes));
+fs.writeFileSync(path.join(root, "new/panel.html"), `<!doctype html>
+  <div id="mask" style="overflow: hidden; width: 120px; border: 3px solid">
+    <div id="panel" style="overflow: auto; width: 180px; height: 80px; border: 4px solid">
+      <div style="margin-top: 40px; height: 60px">Changed</div>
+      <div style="height: 140px"></div>
+    </div>
+  </div>`);
 
 // Runs in the generated viewer. Check the actual marker boxes, including
 // CSS and alignment, not just the button state or the numbers in the bar.
 async function checkHighlights() {
   const byId = id => document.getElementById(id);
   const click = id => byId(id).click();
-  const old = byId("oldFrame");
-  const current = byId("newFrame");
+  let old = byId("oldFrame");
+  let current = byId("newFrame");
   const meta = () => byId("diffMeta").textContent;
   const count = selector => document.querySelectorAll(selector).length;
   const check = (condition, message) => {
@@ -74,6 +81,8 @@ async function checkHighlights() {
   check(!count(".highlights > div"), "Markers left after toggle off");
 
   click("nextBtn");
+  old = byId("oldFrame");
+  current = byId("newFrame");
   click("highlightBtn"); // Before either navigation can finish.
   check(!count(".highlights > div"), "Stale markers during navigation");
   await until(() => marked(old, "button", "del") && marked(current, "button", "add"), "Permalink change");
@@ -84,9 +93,45 @@ async function checkHighlights() {
   current.src = current.src;
   await until(() => previous !== current.contentDocument && meta() === "+1 / -1 / ~0" &&
     marked(current, "button", "add"), "Iframe reload");
+
+  const link = current.contentDocument.querySelector("a");
+  link.href = "./panel.html";
+  link.click();
+  await until(() => current.contentDocument?.getElementById("panel") && meta() === "+1 / -3 / ~0",
+    "Same-origin link did not reconnect highlights");
+  const panel = current.contentDocument.getElementById("panel");
+  const mask = current.contentDocument.getElementById("mask");
+  function clipped(top, height) {
+    const markers = current.nextElementSibling.querySelectorAll(".rsd-add-hl");
+    if (markers.length !== 1) return false;
+    const rect = markers[0].getBoundingClientRect();
+    const pane = current.getBoundingClientRect();
+    const box = panel.getBoundingClientRect();
+    return Math.abs(rect.left - pane.left - box.left - panel.clientLeft) < 1 &&
+      Math.abs(rect.right - pane.left - mask.getBoundingClientRect().left - mask.clientLeft - mask.clientWidth) < 1 &&
+      Math.abs(rect.top - pane.top - box.top - panel.clientTop - top) < 1 &&
+      Math.abs(rect.height - height) < 1;
+  }
+  await until(() => clipped(40, 40), "Marker escaped nested clip before scroll");
+  panel.scrollTop = 70;
+  await until(() => clipped(0, 30), "Marker escaped nested clip after scroll");
+  panel.scrollTop = 99;
+  await until(() => clipped(0, 1), "Marker grew beyond one visible pixel");
+  panel.scrollTop = 120;
+  await until(() => !count(".rsd-add-hl"), "Fully clipped marker still visible");
+  const fixed = panel.appendChild(current.contentDocument.createElement("div"));
+  fixed.id = "fixed";
+  fixed.style.cssText = "position: fixed; top: 300px; left: 10px";
+  fixed.textContent = "Fixed";
+  await until(() => meta() === "+2 / -3 / ~0" && marked(current, "#fixed", "add"),
+    "Missing viewport-fixed addition after navigation");
+  panel.style.transform = "translateZ(0)";
+  await until(() => !count(".rsd-add-hl"), "Fixed descendant escaped its transformed container");
+
   click("prevBtn");
   click("nextBtn");
   click("prevBtn");
+  current = byId("newFrame");
   await until(() => meta() === "+3 / -2 / ~1" && marked(current, "h1", "add"), "Rapid route changes");
 }
 
