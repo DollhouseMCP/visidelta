@@ -7,7 +7,7 @@ It builds two versions of a site (`base` and `current`), then serves a browser U
 - Split and single-pane viewing
 - Sidebar navigation across changed pages
 - Add / delete / moved highlighting toggles
-- Fuzzy moved-line detection to reduce false positives
+- Moved-block detection that keeps small edits visible
 
 ## Why this exists
 
@@ -116,13 +116,22 @@ Available env vars inside build commands:
 ## Notes
 
 - Changed pages are inferred from changed `*.md` files by default.
-- Excludes include `README.md`, `LICENSE`, `docs/*`, `scripts/*`, `.github/*`.
+- Excludes include `README.md`, `LICENSE`, `docs/*`, `scripts/*`, `.github/*`, `_includes/*`, `_layouts/*`, `_data/*`.
 - Add extra excludes with `EXTRA_EXCLUDE_GLOBS`.
+
+## Highlight changes
+
+The viewer compares rendered text, links and media in the two same-origin frames, including content from templates and data files. The counts refer to rendered blocks. The build still writes source diffs in `diffs/` for other tools.
+
+Turn on **Highlight changes** to see deletions in red on Old and additions in green on New. Edits appear on both sides. **Moved** shows identical blocks that changed order in amber. The viewer draws the markers above each frame, leaving the site's DOM and CSP intact.
+
+Serve the output over HTTP or HTTPS with both snapshots on the viewer's origin. This is a DOM comparison and can miss changes limited to CSS or the pixels of an image at the same URL.
 
 ## CI
 
 - `shellcheck` runs against all shipped shell scripts.
 - A smoke test creates a temporary git fixture repo and validates generated output.
+- `./tests/highlights.sh` checks the generated viewer in Chrome at root and nested preview URLs. For this test only, install Chrome and run `npm install --no-save --no-package-lock --ignore-scripts playwright-core@1.59.1`.
 
 ## GitHub Pages
 
